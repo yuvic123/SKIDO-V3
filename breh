@@ -1,22 +1,65 @@
--- Merged & cleaned vault farm script
--- Execution order:
--- 1. Auto-reconnect / ErrorPrompt server-hop handler (executes FIRST)
--- 2. Auto-unjail module
--- 3. Main vault farm module
--- 4. Mod / target player detector (executes LAST)
+
+local _GuiService = game:GetService("GuiService")
+local _TeleportService = game:GetService("TeleportService")
+local _Players = game:GetService("Players")
+local _CoreGui = game:GetService("CoreGui")
+local _LocalPlayer = _Players.LocalPlayer or _Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+
+local _instantHopRequested = false
+local _triggerInstantHopFn = nil
+
+local function RequestInstantReconnect()
+	_instantHopRequested = true
+	if type(_triggerInstantHopFn) == "function" then
+		task.spawn(_triggerInstantHopFn)
+	else
+		task.spawn(function()
+			while not _triggerInstantHopFn do
+				task.wait(0.05)
+			end
+			_triggerInstantHopFn()
+		end)
+	end
+end
+
+_GuiService.ErrorMessageChanged:Connect(function()
+	RequestInstantReconnect()
+end)
+
+task.spawn(function()
+	local promptGui = _CoreGui:WaitForChild("RobloxPromptGui", 15)
+	local promptOverlay = promptGui and promptGui:WaitForChild("promptOverlay", 10)
+	if not promptOverlay then return end
+
+	if promptOverlay:FindFirstChild("ErrorPrompt") then
+		RequestInstantReconnect()
+	end
+
+	promptOverlay.ChildAdded:Connect(function(child)
+		if child.Name == "ErrorPrompt" then
+			RequestInstantReconnect()
+		end
+	end)
+end)
+
+_LocalPlayer.OnTeleport:Connect(function(state)
+	if state == Enum.TeleportState.Failed then
+		RequestInstantReconnect()
+	end
+end)
 task.wait(10)
 local unpack_ = unpack or table.unpack
-local GuiService = game:GetService("GuiService")
-local TeleportService = game:GetService("TeleportService")
-local Players = game:GetService("Players")
+local GuiService = _GuiService
+local TeleportService = _TeleportService
+local Players = _Players
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
-local CoreGui = game:GetService("CoreGui")
-local LocalPlayer = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+local CoreGui = _CoreGui
+local LocalPlayer = _LocalPlayer
 local request_ = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
 
 -- ==========================================
--- 1. AUTO-RECONNECT & SERVER HOP (EXECUTES FIRST)
+-- 1. AUTO-RECONNECT & SERVER HOP
 -- ==========================================
 
 local visitedServersFile = "vault_visited_servers_" .. game.PlaceId .. "_" .. LocalPlayer.UserId .. ".json"
@@ -257,38 +300,10 @@ local function StartHopLoop()
 	end)
 end
 
--- Bind kick / error prompt auto-reconnect immediately before anything else runs
-GuiService.ErrorMessageChanged:Connect(function()
+_triggerInstantHopFn = StartHopLoop
+if _instantHopRequested then
 	StartHopLoop()
-end)
-
-task.spawn(function()
-	local promptOverlay = CoreGui:WaitForChild("RobloxPromptGui", 15)
-	if promptOverlay then
-		promptOverlay = promptOverlay:WaitForChild("promptOverlay", 10)
-	end
-	if not promptOverlay then
-		return
-	end
-
-	if promptOverlay:FindFirstChild("ErrorPrompt") then
-		StartHopLoop()
-	end
-
-	promptOverlay.ChildAdded:Connect(function(child)
-		if child.Name == "ErrorPrompt" then
-			StartHopLoop()
-		end
-	end)
-end)
-
-LocalPlayer.OnTeleport:Connect(function(state)
-	if state == Enum.TeleportState.Failed then
-		hopBusy = false
-		task.wait(1.5)
-		DoServerHop()
-	end
-end)
+end
 
 -- ==========================================
 -- 2. AUTO-UNJAIL MODULE
