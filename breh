@@ -13,6 +13,7 @@ local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
 local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
+local request_ = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
 
 -- ==========================================
 -- 1. AUTO-RECONNECT & SERVER HOP (EXECUTES FIRST)
@@ -57,17 +58,21 @@ local function ResetVisitedServers()
 	SaveVisitedServers()
 end
 
-local function FilterEligibleServers(serverPage, minPlayers, maxPlayers)
+local function FilterEligibleServers(serverPage, minPlayers, maxPlayers, ignoreVisited)
 	local eligible = {}
 	for _, server in ipairs(serverPage.data) do
 		local valid = type(server) == "table"
-		if valid then valid = type(server.id) == "string" end
-		if valid then valid = type(server.playing) == "number" end
-		if valid then valid = type(server.maxPlayers) == "number" end
-		if valid then valid = server.id ~= game.JobId end
-		if valid then valid = not visitedServers[server.id] end
-		if valid then valid = server.playing < server.maxPlayers end
-		if valid then valid = server.playing >= minPlayers and server.playing <= maxPlayers end
+			and type(server.id) == "string"
+			and type(server.playing) == "number"
+			and type(server.maxPlayers) == "number"
+			and server.id ~= game.JobId
+			and server.playing < server.maxPlayers
+			and server.playing >= minPlayers
+			and server.playing <= maxPlayers
+
+		if valid and not ignoreVisited then
+			valid = not visitedServers[server.id]
+		end
 
 		if valid then
 			table.insert(eligible, server.id)
@@ -81,14 +86,47 @@ if game.JobId ~= "" then
 	SaveVisitedServers()
 end
 
+local function HttpGetText(url)
+	local ok, body = pcall(function()
+		return game:HttpGet(url)
+	end)
+	if ok and type(body) == "string" and #body > 0 then
+		return body
+	end
+
+	if type(request_) == "function" then
+		local reqOk, resp = pcall(function()
+			return request_({
+				Url = url,
+				Method = "GET",
+				Headers = { ["Accept"] = "application/json" }
+			})
+		end)
+		if reqOk and type(resp) == "table" and type(resp.Body) == "string" and #resp.Body > 0 then
+			return resp.Body
+		end
+	end
+
+	return nil
+end
+
 local function FetchServerPage(sortOrder, cursor)
-	local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=" .. sortOrder .. "&limit=100"
-	if cursor then
+	local url = "https://games.roblox.com/v1/games/"
+		.. tostring(PlaceId)
+		.. "/servers/Public?sortOrder="
+		.. tostring(sortOrder)
+		.. "&excludeFullGames=true&limit=50"
+	if cursor and cursor ~= "" then
 		url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
 	end
 
+	local raw = HttpGetText(url)
+	if not raw then
+		return nil
+	end
+
 	local ok, result = pcall(function()
-		return HttpService:JSONDecode(unpack_({ game:HttpGet(url) }))
+		return HttpService:JSONDecode(raw)
 	end)
 
 	if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
@@ -97,12 +135,62 @@ local function FetchServerPage(sortOrder, cursor)
 	return result
 end
 
-local FindEligibleServer
 local isHopping = false
 local hopBusy = false
 
+local function ScanPagesForServer(sortOrder, minPlayers, maxPlayers, ignoreVisited, maxPages)
+	local allMatches = {}
+	local cursor = nil
+	local seenCursors = {}
+	local pagesChecked = 0
+
+	while pagesChecked < maxPages do
+		pagesChecked = pagesChecked + 1
+		local page = FetchServerPage(sortOrder, cursor)
+		if not page then
+			break
+		end
+
+		local matches = FilterEligibleServers(page, minPlayers, maxPlayers, ignoreVisited)
+		for _, id in ipairs(matches) do
+			table.insert(allMatches, id)
+		end
+
+		if #allMatches > 0 then
+			return allMatches[math.random(1, #allMatches)]
+		end
+
+		local nextCursor = page.nextPageCursor
+		if type(nextCursor) ~= "string" or nextCursor == "" or seenCursors[nextCursor] then
+			break
+		end
+		seenCursors[nextCursor] = true
+		cursor = nextCursor
+		task.wait(0.8)
+	end
+
+	return nil
+end
+
+local function FindEligibleServer(sortOrder, ignoreVisited)
+	-- 1. Preferred mid-population range
+	local preferred = ScanPagesForServer(sortOrder, 2, 35, ignoreVisited, 4)
+	if preferred then
+		return preferred
+	end
+
+	-- 2. Low-population / smaller servers
+	local lowPop = ScanPagesForServer("Asc", 1, 20, ignoreVisited, 4)
+	if lowPop then
+		return lowPop
+	end
+
+	-- 3. Any open server except current JobId
+	return ScanPagesForServer(sortOrder, 1, 9999, ignoreVisited, 5)
+end
+
 local function FindEligibleServerWithReset(sortOrder)
-	local found = FindEligibleServer(sortOrder)
+	local found = FindEligibleServer(sortOrder, false)
 	if found then
 		return found
 	end
@@ -110,82 +198,63 @@ local function FindEligibleServerWithReset(sortOrder)
 	ResetVisitedServers()
 	if game.JobId ~= "" then
 		visitedServers[game.JobId] = true
+		SaveVisitedServers()
 	end
-	return FindEligibleServer(sortOrder)
+
+	return FindEligibleServer(sortOrder, true)
 end
 
 local function DoServerHop()
-	if hopBusy then return end
+	if hopBusy then
+		return
+	end
 	hopBusy = true
 
 	local ok, err = pcall(function()
 		local executor = (identifyexecutor and identifyexecutor()) or "Unknown"
-		local useSolara = executor:match("Solara") or executor:match("Xeno") or (not queue_on_teleport)
-		local targetServerId = FindEligibleServerWithReset(useSolara and "Asc" or "Desc")
+		local useSolara = tostring(executor):match("Solara")
+			or tostring(executor):match("Xeno")
+			or (not queue_on_teleport)
+		local sortOrder = useSolara and "Asc" or "Desc"
 
-		if not targetServerId then
-			warn("No eligible server found after cache reset; retrying in 10 seconds.")
-			return
-		end
-
-		if not useSolara and queue_on_teleport then
+		if not useSolara and type(queue_on_teleport) == "function" then
 			pcall(function()
 				queue_on_teleport("if not game:IsLoaded() then game.Loaded:Wait() end")
 			end)
 		end
 
-		TeleportService:TeleportToPlaceInstance(game.PlaceId, targetServerId, LocalPlayer)
+		local targetServerId = FindEligibleServerWithReset(sortOrder)
+		if targetServerId then
+			TeleportService:TeleportToPlaceInstance(PlaceId, targetServerId, LocalPlayer)
+		else
+			warn("Server API returned no instance ID; falling back to general place hop.")
+			TeleportService:Teleport(PlaceId, LocalPlayer)
+		end
 	end)
 
 	if not ok then
 		warn("DoServerHop error: " .. tostring(err))
+		pcall(function()
+			TeleportService:Teleport(PlaceId, LocalPlayer)
+		end)
 	end
 
 	task.wait(2)
 	hopBusy = false
 end
 
-FindEligibleServer = function(sortOrder)
-	local firstPage = FetchServerPage(sortOrder)
-	if not firstPage then
-		return nil
-	end
-
-	local candidates = FilterEligibleServers(firstPage, 2, 35)
-	if #candidates > 0 then
-		return candidates[math.random(1, #candidates)]
-	end
-
-	local nextCursor, seen = firstPage.nextPageCursor, {}
-	local pagesChecked = 0
-
-	while type(nextCursor) == "string" and nextCursor ~= "" and (not seen[nextCursor]) and pagesChecked < 5 do
-		seen[nextCursor] = true
-		pagesChecked = pagesChecked + 1
-		task.wait(1.5)
-
-		local page = FetchServerPage("Asc", nextCursor)
-		if not page then break end
-
-		local fallbackCandidates = FilterEligibleServers(page, 2, 16)
-		if #fallbackCandidates > 0 then
-			return fallbackCandidates[math.random(1, #fallbackCandidates)]
-		end
-
-		nextCursor = page.nextPageCursor
-	end
-
-	return nil
-end
-
 local function StartHopLoop()
-	if isHopping then return end
-	isHopping = true
-	task.wait(1)
-	while true do
-		DoServerHop()
-		task.wait(10)
+	if isHopping then
+		return
 	end
+	isHopping = true
+	task.spawn(function()
+		task.wait(0.5)
+		while true do
+			DoServerHop()
+			task.wait(8)
+		end
+	end)
 end
 
 -- Bind kick / error prompt auto-reconnect immediately before anything else runs
@@ -198,7 +267,9 @@ task.spawn(function()
 	if promptOverlay then
 		promptOverlay = promptOverlay:WaitForChild("promptOverlay", 10)
 	end
-	if not promptOverlay then return end
+	if not promptOverlay then
+		return
+	end
 
 	if promptOverlay:FindFirstChild("ErrorPrompt") then
 		StartHopLoop()
@@ -214,7 +285,7 @@ end)
 LocalPlayer.OnTeleport:Connect(function(state)
 	if state == Enum.TeleportState.Failed then
 		hopBusy = false
-		task.wait(2)
+		task.wait(1.5)
 		DoServerHop()
 	end
 end)
@@ -473,8 +544,6 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
-local request_ = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
-
 local function IsVaultAlive()
 	local Cashiers = workspace:FindFirstChild("Cashiers")
 	if not Cashiers then return false end
@@ -492,11 +561,7 @@ end
 
 local function HopImmediately()
 	WaitUntilUnjailed()
-	if isHopping then return end
-	while true do
-		DoServerHop()
-		task.wait(10)
-	end
+	StartHopLoop()
 end
 
 local function GetNearbyMoneyDrops()
@@ -1078,7 +1143,7 @@ local function checkPlayer(player)
 
 	if triggered then
 		warn("Target/mod detected: " .. player.DisplayName .. " (@" .. player.Name .. ") — hopping.")
-		DoServerHop()
+		StartHopLoop()
 	end
 end
 
@@ -1089,6 +1154,6 @@ Players.PlayerAdded:Connect(checkPlayer)
 
 task.spawn(function()
 	while task.wait(180) do
-		DoServerHop()
+		StartHopLoop()
 	end
 end)
