@@ -1,7 +1,9 @@
--- Original script from discord.gg/syncrypt
--- Deobfuscated / renamed for readability
--- Fixed: grenade attempt limit raised, money drop range increased, rescan before hopping
--- Added: Auto-unjail priority pause/resume integration
+-- Merged & cleaned vault farm script
+-- Execution order:
+-- 1. Auto-reconnect / ErrorPrompt server-hop handler (executes FIRST)
+-- 2. Auto-unjail module
+-- 3. Main vault farm module
+-- 4. Mod / target player detector (executes LAST)
 
 local unpack_ = unpack or table.unpack
 local GuiService = game:GetService("GuiService")
@@ -9,22 +11,226 @@ local TeleportService = game:GetService("TeleportService")
 local Players = game:GetService("Players")
 local HttpService = game:GetService("HttpService")
 local RunService = game:GetService("RunService")
+local CoreGui = game:GetService("CoreGui")
 local LocalPlayer = Players.LocalPlayer or Players:GetPropertyChangedSignal("LocalPlayer"):Wait()
 
--- Shared jail state
+-- ==========================================
+-- 1. AUTO-RECONNECT & SERVER HOP (EXECUTES FIRST)
+-- ==========================================
+
+local visitedServersFile = "vault_visited_servers_" .. game.PlaceId .. "_" .. LocalPlayer.UserId .. ".json"
+local genv = (getgenv and getgenv()) or _G
+
+genv.VaultVisitedServers = genv.VaultVisitedServers or {}
+
+local PlaceId = game.PlaceId
+local placeUserKey = tostring(PlaceId) .. "_" .. tostring(LocalPlayer.UserId)
+local visitedServers = genv.VaultVisitedServers[placeUserKey] or {}
+genv.VaultVisitedServers[placeUserKey] = visitedServers
+
+if type(readfile) == "function" then
+	local ok, result = pcall(function()
+		return HttpService:JSONDecode(unpack_({ readfile(visitedServersFile) }))
+	end)
+	if ok and type(result) == "table" then
+		for k, v in pairs(result) do
+			if type(k) == "string" and v == true then
+				visitedServers[k] = true
+			end
+		end
+	end
+end
+
+local function SaveVisitedServers()
+	if type(writefile) == "function" then
+		local ok, err = pcall(function()
+			writefile(visitedServersFile, HttpService:JSONEncode(visitedServers))
+		end)
+		if not ok then
+			warn("Could not save visited server IDs: " .. tostring(err))
+		end
+	end
+end
+
+local function ResetVisitedServers()
+	table.clear(visitedServers)
+	SaveVisitedServers()
+end
+
+local function FilterEligibleServers(serverPage, minPlayers, maxPlayers)
+	local eligible = {}
+	for _, server in ipairs(serverPage.data) do
+		local valid = type(server) == "table"
+		if valid then valid = type(server.id) == "string" end
+		if valid then valid = type(server.playing) == "number" end
+		if valid then valid = type(server.maxPlayers) == "number" end
+		if valid then valid = server.id ~= game.JobId end
+		if valid then valid = not visitedServers[server.id] end
+		if valid then valid = server.playing < server.maxPlayers end
+		if valid then valid = server.playing >= minPlayers and server.playing <= maxPlayers end
+
+		if valid then
+			table.insert(eligible, server.id)
+		end
+	end
+	return eligible
+end
+
+if game.JobId ~= "" then
+	visitedServers[game.JobId] = true
+	SaveVisitedServers()
+end
+
+local function FetchServerPage(sortOrder, cursor)
+	local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=" .. sortOrder .. "&limit=100"
+	if cursor then
+		url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
+	end
+
+	local ok, result = pcall(function()
+		return HttpService:JSONDecode(unpack_({ game:HttpGet(url) }))
+	end)
+
+	if not ok or type(result) ~= "table" or type(result.data) ~= "table" then
+		return nil
+	end
+	return result
+end
+
+local FindEligibleServer
+local isHopping = false
+local hopBusy = false
+
+local function FindEligibleServerWithReset(sortOrder)
+	local found = FindEligibleServer(sortOrder)
+	if found then
+		return found
+	end
+
+	ResetVisitedServers()
+	if game.JobId ~= "" then
+		visitedServers[game.JobId] = true
+	end
+	return FindEligibleServer(sortOrder)
+end
+
+local function DoServerHop()
+	if hopBusy then return end
+	hopBusy = true
+
+	local ok, err = pcall(function()
+		local executor = (identifyexecutor and identifyexecutor()) or "Unknown"
+		local useSolara = executor:match("Solara") or executor:match("Xeno") or (not queue_on_teleport)
+		local targetServerId = FindEligibleServerWithReset(useSolara and "Asc" or "Desc")
+
+		if not targetServerId then
+			warn("No eligible server found after cache reset; retrying in 10 seconds.")
+			return
+		end
+
+		if not useSolara and queue_on_teleport then
+			pcall(function()
+				queue_on_teleport("if not game:IsLoaded() then game.Loaded:Wait() end")
+			end)
+		end
+
+		TeleportService:TeleportToPlaceInstance(game.PlaceId, targetServerId, LocalPlayer)
+	end)
+
+	if not ok then
+		warn("DoServerHop error: " .. tostring(err))
+	end
+
+	task.wait(2)
+	hopBusy = false
+end
+
+FindEligibleServer = function(sortOrder)
+	local firstPage = FetchServerPage(sortOrder)
+	if not firstPage then
+		return nil
+	end
+
+	local candidates = FilterEligibleServers(firstPage, 2, 35)
+	if #candidates > 0 then
+		return candidates[math.random(1, #candidates)]
+	end
+
+	local nextCursor, seen = firstPage.nextPageCursor, {}
+	local pagesChecked = 0
+
+	while type(nextCursor) == "string" and nextCursor ~= "" and (not seen[nextCursor]) and pagesChecked < 5 do
+		seen[nextCursor] = true
+		pagesChecked = pagesChecked + 1
+		task.wait(1.5)
+
+		local page = FetchServerPage("Asc", nextCursor)
+		if not page then break end
+
+		local fallbackCandidates = FilterEligibleServers(page, 2, 16)
+		if #fallbackCandidates > 0 then
+			return fallbackCandidates[math.random(1, #fallbackCandidates)]
+		end
+
+		nextCursor = page.nextPageCursor
+	end
+
+	return nil
+end
+
+local function StartHopLoop()
+	if isHopping then return end
+	isHopping = true
+	task.wait(1)
+	while true do
+		DoServerHop()
+		task.wait(10)
+	end
+end
+
+-- Bind kick / error prompt auto-reconnect immediately before anything else runs
+GuiService.ErrorMessageChanged:Connect(function()
+	StartHopLoop()
+end)
+
+task.spawn(function()
+	local promptOverlay = CoreGui:WaitForChild("RobloxPromptGui", 15)
+	if promptOverlay then
+		promptOverlay = promptOverlay:WaitForChild("promptOverlay", 10)
+	end
+	if not promptOverlay then return end
+
+	if promptOverlay:FindFirstChild("ErrorPrompt") then
+		StartHopLoop()
+	end
+
+	promptOverlay.ChildAdded:Connect(function(child)
+		if child.Name == "ErrorPrompt" then
+			StartHopLoop()
+		end
+	end)
+end)
+
+LocalPlayer.OnTeleport:Connect(function(state)
+	if state == Enum.TeleportState.Failed then
+		hopBusy = false
+		task.wait(2)
+		DoServerHop()
+	end
+end)
+
+-- ==========================================
+-- 2. AUTO-UNJAIL MODULE
+-- ==========================================
+
 local isJailed = false
 local unjailRunning = true
 
--- Yields execution until the player is confirmed unjailed (Cuff.Value == false)
 local function WaitUntilUnjailed()
 	while isJailed do
 		task.wait(0.1)
 	end
 end
-
--- ==========================================
--- AUTO-UNJAIL MODULE
--- ==========================================
 
 local function GetShopFolder()
 	local ignored = workspace:FindFirstChild("Ignored")
@@ -140,7 +346,6 @@ local function MonitorCharacterJail(char)
 
 		while unjailRunning and cuff.Parent and char.Parent do
 			if cuff.Value == true then
-				-- Immediately signal the main script to pause everything
 				isJailed = true
 
 				local humanoid = char:FindFirstChildOfClass("Humanoid")
@@ -153,10 +358,9 @@ local function MonitorCharacterJail(char)
 						local activated = EquipAndUseKey()
 						if activated then
 							usedThisCuff = true
-							task.wait(0.4) -- Wait for server to process unjail
+							task.wait(0.4)
 						end
 					else
-						-- Retry activation if still cuffed after initial attempt
 						EquipAndUseKey()
 						task.wait(0.4)
 					end
@@ -165,9 +369,8 @@ local function MonitorCharacterJail(char)
 					task.wait(0.25)
 				end
 			else
-				-- Confirmed unjailed: reset flags so main script can resume
 				if isJailed then
-					task.wait(0.3) -- Brief buffer before resuming vault tasks
+					task.wait(0.3)
 					isJailed = false
 				end
 				usedThisCuff = false
@@ -181,10 +384,9 @@ local function MonitorCharacterJail(char)
 end
 
 -- ==========================================
--- MAIN VAULT FARM MODULE
+-- 3. MAIN VAULT FARM MODULE
 -- ==========================================
 
--- Returns the player's current money from leaderstats or DataFolder
 local function GetPlayerMoney()
 	local leaderstats = LocalPlayer:FindFirstChild("leaderstats")
 	if leaderstats then
@@ -202,194 +404,6 @@ local function GetPlayerMoney()
 	return not DataFolder and 0 or DataFolder.Value
 end
 
--- File path for persisting visited server IDs
-local visitedServersFile = "vault_visited_servers_" .. game.PlaceId .. "_" .. LocalPlayer.UserId .. ".json"
-local genv = getgenv()
-
-genv.VaultVisitedServers = genv.VaultVisitedServers or {}
-
-local PlaceId = game.PlaceId
-local placeUserKey = tostring(PlaceId) .. "_" .. tostring(LocalPlayer.UserId)
-local visitedServers = genv.VaultVisitedServers[placeUserKey] or {}
-
-genv.VaultVisitedServers[placeUserKey] = visitedServers
-
--- Load previously visited server IDs from file
-if type(readfile) == "function" then
-	local ok, result = pcall(function()
-		return HttpService:JSONDecode(unpack_({ readfile(visitedServersFile) }))
-	end)
-	if ok then
-		ok = type(result) == "table"
-	end
-	if ok then
-		for k, v in pairs(result) do
-			if type(k) == "string" and v == true then
-				visitedServers[k] = true
-			end
-		end
-	end
-end
-
--- Filters a server list page to eligible servers (not visited, not full, within player count range)
-local function FilterEligibleServers(serverPage, minPlayers, maxPlayers)
-	local eligible = {}
-	for _, server in ipairs(serverPage.data) do
-		local valid = type(server) == "table"
-		if valid then valid = type(server.id) == "string" end
-		if valid then valid = type(server.playing) == "number" end
-		if valid then valid = type(server.maxPlayers) == "number" end
-		if valid then valid = server.id ~= game.JobId end
-		if valid then valid = not visitedServers[server.id] end
-		if valid then valid = server.playing < server.maxPlayers end
-		if valid then valid = server.playing >= minPlayers and server.playing <= maxPlayers end
-
-		if valid then
-			table.insert(eligible, server.id)
-		end
-	end
-	return eligible
-end
-
--- Mark current server as visited and save to file
-(function()
-	if game.JobId == "" then return end
-	visitedServers[game.JobId] = true
-
-	if type(writefile) == "function" then
-		local ok, err = pcall(function()
-			writefile(visitedServersFile, HttpService:JSONEncode(visitedServers))
-		end)
-		if not ok then
-			warn("Could not save visited server IDs: " .. tostring(err))
-		end
-	else
-		warn("File saving unavailable; visited IDs cannot persist across server joins.")
-	end
-end)()
-
--- Fetches a page of public servers from the Roblox API
-local function FetchServerPage(sortOrder, cursor)
-	local url = "https://games.roblox.com/v1/games/" .. game.PlaceId .. "/servers/Public?sortOrder=" .. sortOrder .. "&limit=100"
-	if cursor then
-		url = url .. "&cursor=" .. HttpService:UrlEncode(cursor)
-	end
-
-	local ok, result = pcall(function()
-		return HttpService:JSONDecode(unpack_({ game:HttpGet(url) }))
-	end)
-
-	if not ok then return nil end
-	if type(result) ~= "table" then return nil end
-	if type(result.data) ~= "table" then return nil end
-	return result
-end
-
-local FindEligibleServer -- forward declaration
-
-local isHopping = false
-
--- Initiates a server hop, trying to find and teleport to an eligible server
-local function DoServerHop()
-	local executor = (identifyexecutor or function() return "Unknown" end)()
-	local useSolara = executor:match("Solara") or (executor:match("Xeno") or not queue_on_teleport)
-	local targetServerId = FindEligibleServer(useSolara and "Asc" or "Desc")
-
-	if not targetServerId then
-		warn("No unvisited eligible server found (fallback: 3-6 players); retrying in 10 seconds.")
-		return
-	end
-
-	if useSolara then
-		TeleportService:TeleportToPlaceInstance(game.PlaceId, targetServerId, LocalPlayer)
-		return
-	end
-
-	queue_on_teleport(" if not game:IsLoaded() then game.Loaded:Wait() end ")
-	TeleportService:TeleportToPlaceInstance(game.PlaceId, targetServerId, LocalPlayer)
-end
-
--- Finds an eligible server ID, paginating through server list as needed
-FindEligibleServer = function(sortOrder)
-	local firstPage = FetchServerPage(sortOrder)
-	local nextCursor, seen = nil, {}
-
-	if firstPage then
-		local candidates = FilterEligibleServers(firstPage, 2, 35)
-		if #candidates > 0 then
-			return candidates[math.random(1, #candidates)]
-		end
-	else
-		return nil
-	end
-
-	-- Fallback: paginate ascending looking for 3-6 player servers
-	while true do
-		local page = FetchServerPage("Asc", nextCursor)
-		if not page then break end
-
-		local candidates = FilterEligibleServers(page, 3, 6)
-		if #candidates > 0 then
-			return candidates[math.random(1, #candidates)]
-		end
-
-		-- Stop if the last server already exceeds the max player count
-		local lastServer = page.data[#page.data]
-		if lastServer and type(lastServer.playing) == "number" and lastServer.playing > 6 then
-			return nil
-		end
-
-		nextCursor = page.nextPageCursor
-		if type(nextCursor) ~= "string" or nextCursor == "" or seen[nextCursor] then
-			return nil
-		end
-
-		seen[nextCursor] = true
-		task.wait(0.25)
-	end
-
-	return nil
-end
-
--- Starts the server hop loop (only runs once)
-local function StartHopLoop()
-	if isHopping then return end
-	isHopping = true
-	task.wait(1)
-	while true do
-		local ok, err = pcall(DoServerHop)
-		if not ok then
-			warn("Server hop failed: " .. tostring(err))
-		end
-		task.wait(10)
-	end
-end
-
--- Trigger hop loop on GUI error message
-GuiService.ErrorMessageChanged:Connect(function()
-	StartHopLoop()
-end)
-
--- Also trigger on ErrorPrompt appearing in CoreGui
-task.spawn(function()
-	local promptOverlay = game:GetService("CoreGui"):WaitForChild("RobloxPromptGui", 15)
-	if promptOverlay then
-		promptOverlay = promptOverlay:WaitForChild("promptOverlay", 10)
-	end
-	if not promptOverlay then return end
-
-	if promptOverlay:FindFirstChild("ErrorPrompt") then
-		StartHopLoop()
-	end
-
-	promptOverlay.ChildAdded:Connect(function(child)
-		if child.Name == "ErrorPrompt" then
-			StartHopLoop()
-		end
-	end)
-end)
-
--- Wait for game and character to fully load
 if not game:IsLoaded() then
 	game.Loaded:Wait()
 end
@@ -397,7 +411,6 @@ end
 local initialChar = LocalPlayer.Character or LocalPlayer.CharacterAdded:Wait()
 initialChar:WaitForChild("FULLY_LOADED_CHAR")
 
--- Start jail monitor on initial character and future respawns
 task.spawn(MonitorCharacterJail, initialChar)
 LocalPlayer.CharacterAdded:Connect(function(char)
 	task.wait(0.5)
@@ -409,7 +422,6 @@ end)
 local CurrentCamera = workspace.CurrentCamera
 local fireclickdetector_ = fireclickdetector
 
--- Loads and executes a remote Lua script by URL
 local function LoadAndRunScript(url)
 	local ok, result = pcall(game.HttpGet, game, url)
 	if ok and result then
@@ -424,14 +436,11 @@ local function LoadAndRunScript(url)
 	end
 end
 
--- Load external scripts
 LoadAndRunScript("https://raw.githubusercontent.com/yuvic123/Unthinkable-Present/refs/heads/main/UP")
 LoadAndRunScript("https://raw.githubusercontent.com/YuvicHaha/batoon/refs/heads/main/bat")
 
--- Position in front of the vault area
 local vaultStandPosition = Vector3.new(-616.1, -31.08, -267.78)
 
--- Body part names for KO cleanup
 local bodyParts = {
 	"Head", "RightHand", "LeftHand", "LowerTorso", "UpperTorso",
 	"LeftLowerLeg", "RightLowerLeg", "RightFoot", "LeftFoot",
@@ -439,7 +448,6 @@ local bodyParts = {
 	"LeftLowerArm", "LeftUpperArm"
 }
 
--- Remove body parts when player is KO'd (to avoid ragdoll issues)
 RunService.Heartbeat:Connect(function()
 	local Character = LocalPlayer.Character
 	if not Character then return end
@@ -465,20 +473,8 @@ RunService.Heartbeat:Connect(function()
 	end
 end)
 
--- Resolve HTTP request function across different executors
-local request_ = request
-if not request_ then
-	request_ = http_request
-	if not request_ then
-		if syn and syn.request then
-			request_ = syn.request
-		elseif fluxus and fluxus.request then
-			request_ = fluxus.request
-		end
-	end
-end
+local request_ = request or http_request or (syn and syn.request) or (fluxus and fluxus.request)
 
--- Returns true if any vault NPC (name matches "VAULT") is alive
 local function IsVaultAlive()
 	local Cashiers = workspace:FindFirstChild("Cashiers")
 	if not Cashiers then return false end
@@ -494,21 +490,15 @@ local function IsVaultAlive()
 	return false
 end
 
--- Simple hop loop without the isHopping guard (used mid-run)
 local function HopImmediately()
 	WaitUntilUnjailed()
 	if isHopping then return end
 	while true do
-		local ok, err = pcall(DoServerHop)
-		if not ok then
-			warn("Server hop failed: " .. tostring(err))
-		end
+		DoServerHop()
 		task.wait(10)
 	end
 end
 
--- Returns nearby MoneyDrop parts within range of the player
--- FIX: increased range from 45 to 90 studs so farther drops aren't missed
 local function GetNearbyMoneyDrops()
 	local drops = {}
 	local dropFolder = workspace:FindFirstChild("Ignored")
@@ -521,7 +511,7 @@ local function GetNearbyMoneyDrops()
 
 	for _, child in ipairs(dropFolder:GetChildren()) do
 		if child.Name == "MoneyDrop" and hrp and child:IsA("BasePart") then
-			if (child.Position - hrp.Position).Magnitude <= 90 then -- FIX: was 45
+			if (child.Position - hrp.Position).Magnitude <= 90 then
 				table.insert(drops, child)
 			end
 		end
@@ -529,10 +519,8 @@ local function GetNearbyMoneyDrops()
 	return drops
 end
 
--- Cache for player headshot thumbnail URL
 local cachedAvatarUrl = nil
 
--- Returns the player's headshot thumbnail URL
 local function GetAvatarUrl()
 	if cachedAvatarUrl then return cachedAvatarUrl end
 
@@ -553,9 +541,8 @@ local function GetAvatarUrl()
 	return cachedAvatarUrl
 end
 
--- Sends a webhook notification with earnings info
 local function SendWebhook(reason, earned)
-	local webhook = getgenv().webhook
+	local webhook = genv.webhook
 	if not webhook or webhook == "" or not request_ then return end
 
 	local totalMoney = GetPlayerMoney()
@@ -591,7 +578,6 @@ local function SendWebhook(reason, earned)
 	end)
 end
 
--- Buys a grenade from the shop by teleporting to the shop NPC and clicking
 local function BuyGrenade()
 	WaitUntilUnjailed()
 	local Shop = workspace:FindFirstChild("Ignored")
@@ -612,16 +598,13 @@ local function BuyGrenade()
 	end
 end
 
--- Main vault run logic
 local function RunVault()
-	-- Wait for character
 	while not (LocalPlayer.Character and LocalPlayer.Character:FindFirstChild("HumanoidRootPart")) do
 		task.wait()
 	end
 
 	WaitUntilUnjailed()
 
-	-- Skip if no vaults are alive on join
 	if not IsVaultAlive() then
 		SendWebhook("Instant Skip: All 4 vaults are empty on join.", 0)
 		HopImmediately()
@@ -633,12 +616,10 @@ local function RunVault()
 	local Humanoid = Character:WaitForChild("Humanoid")
 	local moneyAtStart = GetPlayerMoney()
 
-	-- Move to vault area
 	WaitUntilUnjailed()
 	HumanoidRootPart.CFrame = CFrame.new(vaultStandPosition)
 	task.wait(1.2)
 
-	-- Check if the outer vault door (VaultPart) exists
 	local function GetVaultPart()
 		local m = workspace:FindFirstChild("MAP")
 		if m then m = m:FindFirstChild("Map") end
@@ -648,16 +629,14 @@ local function RunVault()
 	end
 
 	local vaultPart = GetVaultPart()
-	local vaultIsOpen = not vaultPart -- if VaultPart is gone, vault is already open
+	local vaultIsOpen = not vaultPart
 
-	-- Shop items to purchase
 	local shopItems = {
-		{ Name = "[Grenade] - $788",             Count = vaultIsOpen and 0 or 3 },
-		{ Name = "[Drum-Shotgun] - $1238",        Count = 1 },
-		{ Name = "18 [Drum-Shotgun Ammo] - $73",  Count = 4 }
+		{ Name = "[Grenade] - $788",            Count = vaultIsOpen and 0 or 3 },
+		{ Name = "[Drum-Shotgun] - $1238",       Count = 1 },
+		{ Name = "18 [Drum-Shotgun Ammo] - $73", Count = 4 }
 	}
 
-	-- Buy items from the shop
 	local Shop = workspace:FindFirstChild("Ignored")
 	if Shop then Shop = Shop:FindFirstChild("Shop") end
 	if Shop then
@@ -679,7 +658,6 @@ local function RunVault()
 		end
 	end
 
-	-- Locks camera to look at a target part; returns restore and update functions
 	local function LockCameraAt(targetPart)
 		local savedCameraMode = LocalPlayer.CameraMode
 		local savedMinZoom = LocalPlayer.CameraMinZoomDistance
@@ -703,7 +681,7 @@ local function RunVault()
 
 		local function UpdateCamera()
 			if restored then return end
-			if isJailed then return end -- Pause camera override while jailed
+			if isJailed then return end
 			if LocalPlayer.Character ~= Character or not HumanoidRootPart.Parent or Humanoid.Health <= 0 then
 				RestoreCamera()
 				return
@@ -732,7 +710,6 @@ local function RunVault()
 		return RestoreCamera, UpdateCamera
 	end
 
-	-- Simulate a tap/click at screen center (mobile support)
 	local function TapScreenCenter()
 		if isJailed then return end
 		local UIS = game:GetService("UserInputService")
@@ -753,23 +730,19 @@ local function RunVault()
 		end
 	end
 
-	-- Throws grenades to blow open the outer vault; returns true if vault opened, false on failure
-	-- FIX: attempt limit raised from 4 to 8, added extra settle time after each explosion
 	local function BlastOpenOuterVault()
 		local attempts = 0
 		while true do
 			WaitUntilUnjailed()
 
 			local currentVaultPart = GetVaultPart()
-
-			-- Vault is open
 			if not (currentVaultPart and currentVaultPart.Parent) then
 				return true
 			end
 			if Humanoid.Health <= 0 or LocalPlayer.Character ~= Character then
 				return false
 			end
-			if attempts >= 8 then -- FIX: was 4
+			if attempts >= 8 then
 				warn("Outer vault is still closed after 8 grenade attempts; server hopping.")
 				HopImmediately()
 				return false
@@ -777,7 +750,6 @@ local function RunVault()
 
 			attempts = attempts + 1
 
-			-- Get or buy a grenade
 			local grenade = LocalPlayer.Backpack:FindFirstChild("[Grenade]") or Character:FindFirstChild("[Grenade]")
 			if not grenade then
 				BuyGrenade()
@@ -790,7 +762,6 @@ local function RunVault()
 				return false
 			end
 
-			-- Move and throw
 			WaitUntilUnjailed()
 			HumanoidRootPart.CFrame = CFrame.new(vaultStandPosition)
 			task.wait(0.6)
@@ -815,18 +786,16 @@ local function RunVault()
 			task.wait(2.2)
 			restoreCam()
 			Humanoid:UnequipTools()
-			task.wait(2)
-			task.wait(1) -- FIX: extra settle time so VaultPart destruction can register
+			task.wait(3)
 		end
 	end
 
-	-- Blast open the inner vault door if it's closed
 	if not vaultIsOpen and vaultPart then
 		local attempts = 0
 		while true do
 			WaitUntilUnjailed()
 
-			local stillExists = vaultPart and vaultPart.Parent and attempts < 8 -- FIX: was 4
+			local stillExists = vaultPart and vaultPart.Parent and attempts < 8
 			if not stillExists then
 				if attempts >= 8 then
 					warn("Initial vault door still closed after 8 attempts; server hopping.")
@@ -873,20 +842,17 @@ local function RunVault()
 				Humanoid:UnequipTools()
 			end
 
-			task.wait(2)
-			task.wait(1) -- FIX: extra settle time
+			task.wait(3)
 		end
 
 		CurrentCamera.CameraType = Enum.CameraType.Custom
 		CurrentCamera.CameraSubject = Humanoid
 	end
 
-	-- Kill each vault NPC using the Drum-Shotgun
 	local Cashiers = workspace:FindFirstChild("Cashiers")
 	if Cashiers then
 		for _, npc in ipairs(Cashiers:GetChildren()) do
 			WaitUntilUnjailed()
-			-- Ensure outer vault is open before engaging each NPC
 			if not BlastOpenOuterVault() then return end
 
 			local npcHumanoid = npc:FindFirstChildOfClass("Humanoid")
@@ -905,14 +871,12 @@ local function RunVault()
 					HumanoidRootPart.CFrame = standCFrame
 					task.wait(0.2)
 
-					-- Keep shooting until NPC is dead
 					while npcHumanoid.Health > 0 and npc.Parent do
 						if Humanoid.Health <= 0 then
 							LocalPlayer.CameraMode = Enum.CameraMode.Classic
 							return
 						end
 
-						-- Pause combat immediately if jailed
 						if isJailed then
 							LocalPlayer.CameraMode = Enum.CameraMode.Classic
 							Humanoid:UnequipTools()
@@ -927,7 +891,6 @@ local function RunVault()
 							task.wait(0.2)
 						end
 
-						-- Re-blast vault if it closes mid-fight
 						local innerVaultPart = GetVaultPart()
 						if innerVaultPart and innerVaultPart.Parent then
 							Humanoid:UnequipTools()
@@ -943,10 +906,8 @@ local function RunVault()
 							task.wait(0.2)
 						end
 
-						-- Face the NPC
 						HumanoidRootPart.CFrame = CFrame.new(HumanoidRootPart.Position, Vector3.new(npcHead.Position.X, npcHead.Position.Y, npcHead.Position.Z))
 
-						-- Reload if low on ammo
 						local ammoValue = shotgun:FindFirstChild("Ammo")
 						if ammoValue and ammoValue.Value <= 1 then
 							local MainEvent = game:GetService("ReplicatedStorage"):FindFirstChild("MainEvent")
@@ -971,13 +932,11 @@ local function RunVault()
 		end
 	end
 
-	-- Collect money drops
 	Humanoid:UnequipTools()
 	task.wait(0.5)
 
 	local lockToCFrame = nil
 	local lockConnection = RunService.PreSimulation:Connect(function()
-		-- Do not override CFrame while jailed so BuyKey() can teleport freely
 		if not isJailed and lockToCFrame and HumanoidRootPart.Parent and LocalPlayer.Character == Character and Humanoid.Health > 0 then
 			HumanoidRootPart.CFrame = lockToCFrame
 		end
@@ -989,14 +948,11 @@ local function RunVault()
 			lockToCFrame = nil
 			local jailStart = tick()
 			WaitUntilUnjailed()
-			-- Exclude time spent unjailing from the 25-second collection window
 			startTime = startTime + (tick() - jailStart)
 		end
 
 		local drops = GetNearbyMoneyDrops()
 
-		-- FIX: don't hop on first empty scan — wait and rescan once to avoid
-		-- hopping early when drops spawn slightly outside the previous 45 stud range
 		if #drops == 0 then
 			task.wait(1.5)
 			WaitUntilUnjailed()
@@ -1036,14 +992,103 @@ local function RunVault()
 	HopImmediately()
 end
 
--- Entry point
 if IsVaultAlive() then
 	LocalPlayer.CharacterAdded:Connect(function()
 		task.wait(1.5)
 		RunVault()
 	end)
-	RunVault()
+	task.spawn(RunVault)
 else
 	SendWebhook("Instant Skip: Server empty at execution.", 0)
-	HopImmediately()
+	task.spawn(HopImmediately)
 end
+
+-- ==========================================
+-- 4. MOD / TARGET PLAYER DETECTOR (EXECUTES LAST)
+-- ==========================================
+
+local TARGET_USER_IDS = {
+	[443031366]=1,[114394094]=1,[1246909240]=1,[225429011]=1,[29761878]=1,[479990735]=1,
+	[91167436]=1,[3144236841]=1,[7289058043]=1,[325087804]=1,[80774189]=1,[4932403585]=1,
+	[5348287604]=1,[633295515]=1,[38079729]=1,[2400546537]=1,[1820169967]=1,[3146910490]=1,
+	[582848759]=1,[952772126]=1,[4450100976]=1,[7295980342]=1,[1925852836]=1,[879973647]=1,
+	[409187435]=1,[5248905353]=1,[4799579130]=1,[1155756998]=1,[473150067]=1,[586731666]=1,
+	[1910378535]=1,[373563679]=1,[3629583261]=1,[1294483959]=1,[1116204633]=1,[2882918795]=1,
+	[110928385]=1,[96315796]=1,[2230964929]=1,[2407503963]=1,[5554615552]=1,[1089138046]=1,
+	[142632999]=1,[297492959]=1,[110112214]=1,[3525918505]=1,[338972829]=1,[2393807480]=1,
+	[1929137081]=1,[2064231863]=1,[41522278]=1,[1570505562]=1,[217619263]=1,[53521021]=1,
+	[582063704]=1,[186480194]=1,[2406939482]=1,[171832169]=1,[2220169967]=1,[8195210]=1,
+	[7077693971]=1,[2846299656]=1,[911186760]=1,[207355228]=1,[4831862850]=1,[221295049]=1,
+	[328566086]=1,[3333755037]=1,[1523513359]=1,[394803371]=1,[81720432]=1,[3063187678]=1,
+	[1729667205]=1,[620269054]=1,[523597957]=1,[4886994638]=1,[2098138046]=1,[1436460]=1,
+	[146712433]=1,[12489473551]=1,[372914675]=1,[5333755037]=1,[2238004736]=1,[248204181]=1,
+	[459420681]=1,[4002499592]=1,[106672573]=1,[315592893]=1,[4320169967]=1,[145740081]=1,
+	[88245038]=1,[419293944]=1,[715438665]=1,[1174637810]=1,[14921263]=1,[4956808630]=1,
+	[7894101548]=1,[536965291]=1,[23030705654]=1,[123597957]=1,[1680068241]=1,[2842699656]=1,
+	[3944434729]=1,[240075378]=1,[5394101548]=1,[402334307]=1,[9529137081]=1,[22009222]=1,
+	[8185389788]=1,[2207291]=1,[1125992823]=1,[876419039]=1,[98295368]=1,[1731561580]=1,
+	[5019169384]=1,[722314979]=1,[4662851274]=1,[173500963]=1,[78239093]=1,[8886994638]=1,
+	[6619246459]=1,[1762851274]=1,[3894123313]=1,[2700510295]=1,[666716207]=1,[1778855490]=1,
+	[178740562]=1,[246522640]=1,[1129106736]=1,[971193650]=1,[1644663549]=1,[2338712284]=1,
+	[1466185]=1,[4459085255]=1,[1507503963]=1,[113950996]=1,[2320169967]=1,[421295049]=1,
+	[4717217397]=1,[102507934]=1,[2790829783]=1,[786293026]=1,[7804742767]=1,[52535762]=1,
+	[339868684]=1,[132832245]=1,[219056725]=1,[91362745]=1,[7931862850]=1,[1029137081]=1,
+	[948787588]=1,[3243760417]=1,[1098138046]=1,[3133243078]=1,[4338260355]=1,[1075239751]=1,
+	[7063187678]=1,[170526279]=1,[2456939876]=1,[63421021]=1,[5327001188]=1,[133827245]=1,
+	[81900718]=1,[1091633963]=1,[202334307]=1,[1688591768]=1,[169098547]=1,[449942262]=1,
+	[9174637810]=1,[57393204]=1,[298940220]=1,[4434472404]=1,[577984624]=1,[285869823]=1,
+	[469524638]=1,[944210157]=1,[337774043]=1,[1459611794]=1,[2030781345]=1,[2660169967]=1,
+	[334187851]=1,[5323444045]=1,[282632296]=1,[665469352]=1,[1177029768]=1,[32581425]=1,
+	[416923057]=1,[4448767244]=1,[1538998338]=1,[2330781345]=1,[354796690]=1,[143288359]=1,
+	[7778855490]=1,[368128037]=1,[793014882]=1,[2436443864]=1,[1207283788]=1,[534942844]=1,[3436460]=1,
+	[2640311526]=1,[7958352651]=1,[528204181]=1,[551910329]=1,[8723528044]=1,[90717598]=1,
+}
+
+local GROUP_DEFINITIONS = {
+	[10604500] = {"celebs", "roblox verified", "trades"},
+	[17215700] = nil,
+	[8068202] = nil,
+	[4698921] = {"owner", "admin", "devs", "monetization", "contributed", "moderators"},
+}
+
+local function checkPlayer(player)
+	if not player or player == LocalPlayer then return end
+
+	local triggered = false
+	if TARGET_USER_IDS[player.UserId] then
+		triggered = true
+	end
+
+	if not triggered then
+		for groupId, roles in pairs(GROUP_DEFINITIONS) do
+			local ok, inGroup = pcall(player.IsInGroup, player, groupId)
+			if ok and inGroup then
+				if roles == nil then
+					triggered = true
+				else
+					local rok, role = pcall(player.GetRoleInGroup, player, groupId)
+					if rok and role and table.find(roles, string.lower(role)) then
+						triggered = true
+					end
+				end
+			end
+			if triggered then break end
+		end
+	end
+
+	if triggered then
+		warn("Target/mod detected: " .. player.DisplayName .. " (@" .. player.Name .. ") — hopping.")
+		DoServerHop()
+	end
+end
+
+for _, p in ipairs(Players:GetPlayers()) do
+	checkPlayer(p)
+end
+Players.PlayerAdded:Connect(checkPlayer)
+
+task.spawn(function()
+	while task.wait(180) do
+		DoServerHop()
+	end
+end)
