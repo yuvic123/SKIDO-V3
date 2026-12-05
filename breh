@@ -4,7 +4,7 @@
 -- 2. Auto-unjail module
 -- 3. Main vault farm module
 -- 4. Mod / target player detector (executes LAST)
-
+task.wait(10)
 local unpack_ = unpack or table.unpack
 local GuiService = game:GetService("GuiService")
 local TeleportService = game:GetService("TeleportService")
